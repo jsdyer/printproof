@@ -1,16 +1,17 @@
-"""Exercise the built starter at a project subpath in Chromium."""
+"""Check the complete workflow in Chromium at an independent Pages subpath."""
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 from pathlib import Path
+from zipfile import ZipFile
+import base64
+import os
 import shutil
 import tempfile
-import sys
 import threading
 from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
-from build import build
 
 
 class QuietHandler(SimpleHTTPRequestHandler):
@@ -18,75 +19,129 @@ class QuietHandler(SimpleHTTPRequestHandler):
         pass
 
 
+def download(page, selector):
+    with page.expect_download() as event:
+        page.click(selector)
+    return event.value.path().read_bytes()
+
+
+def inspect(page, contents):
+    assert contents[:4] == b'\xff\xd8\xff\xe0'
+    assert contents[13:18] == bytes([1, 1, 44, 1, 44])
+    return page.evaluate("""async encoded => {
+       const image = new Image();
+       image.src = 'data:image/jpeg;base64,'+encoded;
+       await image.decode();
+       const c = document.createElement('canvas');
+       c.width = image.width;
+       c.height = image.height;
+       const g = c.getContext('2d');
+       g.drawImage(image,0,0);
+       const at = (x,y) => Array.from(g.getImageData(x,y,1,1).data);
+       return {w:c.width,h:c.height,edge:at(5,5),centre:at(900,600),bar:at(900,64),gap:at(900,54)};
+    }""", base64.b64encode(contents).decode())
+
+
+def exercise(page, url, screenshots):
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.goto(url)
+    assert "1800 × 1200" in page.inner_text("#spec")
+    page.screenshot(path=screenshots / "desktop.png", full_page=True)
+    target = download(page, "#chart")
+    layout = inspect(page, target)
+    assert (layout['w'], layout['h']) == (1800, 1200)
+    assert max(layout['bar'][:3]) < 20 and min(layout['gap'][:3]) > 225
+    page.select_option("#size", "custom")
+    page.fill("#short", "4.25")
+    page.select_option("#orientation", "Portrait")
+    assert "1275 × 1800" in page.inner_text("#spec")
+    page.fill("#short", "1")
+    assert page.is_disabled("#chart")
+    page.select_option("#size", "4x6")
+    page.select_option("#orientation", "Landscape")
+    page.click("#try")
+    assert "6.6%" in page.inner_text("#result")
+    page.click("[data-step=measure]")
+    page.fill("#top", "4")
+    page.fill("#right", "20")
+    assert page.is_disabled("#next")
+    page.fill("#right", "2")
+    page.click("#manage")
+    page.fill("#name", "Shop <img> gloss")
+    page.click("#save")
+    assert "Saved" in page.inner_text("#feedback")
+    page.reload()
+    page.click("#manage")
+    assert page.locator("#saved option").count() == 1
+    assert page.locator("#labs img").count() == 0
+    page.click("#load")
+    assert "4 top" in page.inner_text("#summary")
+    assert page.input_value("#right") == "2"
+    page.click("#enlarge")
+    assert page.is_visible("#detail")
+    page.keyboard.press("Escape")
+    first = {"name": "sample.jpg", "mimeType": "image/jpeg", "buffer": target}
+    png = page.evaluate("""() => {
+        const c=document.createElement('canvas');
+        c.width=160; c.height=160;
+        const g=c.getContext('2d');
+        g.fillStyle='#136fd3'; g.fillRect(0,0,160,160);
+        return c.toDataURL('image/png').split(',')[1];
+    }""")
+    second = {"name": "<bad>.png", "mimeType": "image/png", "buffer":base64.b64decode(png)}
+    page.set_input_files("#files", [first, second])
+    page.select_option("#photos", index=1)
+    page.wait_for_selector('#batch:enabled')
+    assert "Enlarging" in page.inner_text("#quality")
+    assert page.locator("#queue bad").count() == 0
+    page.click("[data-view=fill]")
+    assert "Red" in page.inner_text("#key")
+    single = inspect(page, download(page, "#single"))
+    assert min(single['edge'][:3]) > 240 and single['centre'][0] < 30
+    with ZipFile(BytesIO(download(page, "#batch"))) as archive:
+        assert len(archive.namelist()) == 2
+        assert archive.testzip() is None
+        assert all('bad' not in name for name in archive.namelist())
+        assert inspect(page, archive.read(archive.namelist()[1])) == single
+    for width in [390, 320]:
+        page.set_viewport_size({"width":width, "height":844})
+        for name in ("test", "measure", "pad"):
+            page.click(f"[data-step={name}]")
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            if width == 390:
+                page.screenshot(path=screenshots / f"mobile-{name}.png", full_page=True)
+    page.click("#clear")
+    assert "Sample" in page.text_content("#type")
+    page.set_input_files("#files", dict(first,buffer=b'broken'))
+    page.wait_for_selector("#status.error")
+    assert page.is_disabled("#single")
+    page.click("#clear")
+    assert page.is_enabled("#single")
+    page.click("#manage")
+    page.once("dialog", lambda dialog: dialog.accept())
+    page.click("#remove")
+    assert page.is_disabled("#load")
+    assert not errors, errors
+
+
 def main():
     screenshots = ROOT / "browser-checks"
     screenshots.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory() as temporary:
-        shutil.copytree(ROOT / "dist", Path(temporary) / "example-tool")
-        example = Path(temporary) / "preset-fixture"
-        example.mkdir()
-        shutil.copytree(ROOT / "web", example / "web")
-        shutil.copytree(ROOT / "examples/common-pages", example / "common-pages")
-        for name in ("tool.json", "README.md"):
-            shutil.copyfile(ROOT / name, example / name)
-        build(example)
+        shutil.copytree(ROOT / "dist", Path(temporary) / "printproof")
         server = ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietHandler, directory=temporary))
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             with sync_playwright() as p:
-                browser = p.chromium.launch()
-                page = browser.new_page(viewport={"width": 1280, "height": 1000})
-                errors = []
-                page.on("pageerror", lambda error: errors.append(str(error)))
-                page.goto(f"http://127.0.0.1:{server.server_port}/example-tool/")
-                assert page.locator("#input").input_value() == "Halifax\nLangley\nHalifax\nVancouver"
-                assert page.locator("#output").input_value() == "Halifax\nLangley\nVancouver"
-                assert "1 duplicate removed" in page.locator("#status").inner_text()
-                page.locator("#input").fill('<img src=x onerror="alert(1)">\n<img src=x onerror="alert(1)">')
-                assert page.locator("#output").input_value() == '<img src=x onerror="alert(1)">'
-                assert page.locator("img").count() == 0
-                page.locator("#clear").click()
-                assert page.locator("#output").input_value() == ""
-                assert "Paste one item per line" in page.locator("#status").inner_text()
-                page.locator("#sample").click()
-                assert page.locator("#output").input_value() == "Halifax\nLangley\nVancouver"
-                page.screenshot(path=str(screenshots / "desktop.png"), full_page=True)
-                page.set_viewport_size({"width": 390, "height": 844})
-                page.goto(f"http://127.0.0.1:{server.server_port}/example-tool/")
-                assert page.locator("#input").bounding_box()["y"] < 844
-                assert page.locator("#output").input_value() == "Halifax\nLangley\nVancouver"
-                assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
-                page.screenshot(path=str(screenshots / "mobile.png"), full_page=True)
-                page.goto(f"http://127.0.0.1:{server.server_port}/preset-fixture/dist/remove-duplicate-cities/")
-                assert page.locator("#output").input_value() == "Vancouver\nHalifax\nCharlottetown"
-                page.locator("#input").fill("Surrey\nSurrey\nOttawa")
-                assert page.locator("#output").input_value() == "Surrey\nOttawa"
-                page.get_by_role("button", name="Restore example").click()
-                assert page.locator("#output").input_value() == "Vancouver\nHalifax\nCharlottetown"
-                page.goto(f"http://127.0.0.1:{server.server_port}/example-tool/")
-                for mode in ("light", "dark"):
-                    page.emulate_media(color_scheme=mode)
-                    for theme in ("forest", "clay", "orchid", "lagoon", "cobalt"):
-                        ratios = page.evaluate("""theme => {
-                          document.documentElement.dataset.theme = theme;
-                          function luminance(rgb) {
-                            const values = rgb.match(/[0-9]+/g).slice(0,3).map(n => n/255)
-                              .map(c => c <= .04045 ? c/12.92 : ((c+.055)/1.055)**2.4);
-                            return .2126*values[0]+.7152*values[1]+.0722*values[2];
-                          }
-                          return [['body','body'],['#status','section'],['#input','#input'],['#sample','#sample']]
-                            .map(([fg,bg]) => {
-                              const a=luminance(getComputedStyle(document.querySelector(fg)).color);
-                              const b=luminance(getComputedStyle(document.querySelector(bg)).backgroundColor);
-                              return (Math.max(a,b)+.05)/(Math.min(a,b)+.05);
-                            });
-                        }""", theme)
-                        assert min(ratios) >= 4.5, (theme, mode, ratios)
-                assert not errors, errors
+                browser = p.chromium.launch(executable_path=os.getenv("CHROMIUM"))
+                page = browser.new_page(viewport={"width":1280, "height":1000}, accept_downloads=True)
+                exercise(page, f"http://127.0.0.1:{server.server_port}/printproof/", screenshots)
                 browser.close()
-            print("Browser checks passed: project subpath, sample, clear, safe text and mobile layout")
+            print("Passed chart, image, batch, preset, error and mobile checks")
         finally:
             server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

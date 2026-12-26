@@ -1,16 +1,27 @@
 {
-  "id": "coolcode-tool-template",
-  "title": "CoolCode Tool Starter",
-  "description": "A browser-only example that trims lines and removes exact duplicates.",
-  "category": "security",
-  "tags": ["text", "lines", "duplicates"],
-  "icon": "scan-search",
-  "url": "/coolcode-tool-template/",
-  "source": "https://github.com/jsdyer/coolcode-tool-template",
+  "id": "printproof",
+  "title": "Print Proof",
+  "description": "Measure how much a photo lab trims from each edge. Print a test JPEG, preview the crop and save padded copies of your photos.",
+  "category": "field-kit",
+  "tags": [
+    "photography",
+    "printing",
+    "photo lab",
+    "borderless",
+    "crop",
+    "JPEG",
+    "calibration",
+    "4x6",
+    "padding",
+    "batch"
+  ],
+  "icon": "camera",
+  "url": "/printproof/",
+  "source": "https://github.com/jsdyer/printproof",
   "hosting": "project",
   "access": "browser",
   "data_info": {
     "mode": "local",
-    "detail": "The browser reads the text you paste and compares its lines."
+    "detail": "Your measurements and photos stay in the browser. Save a lab preset on this device if you choose."
   }
 }
